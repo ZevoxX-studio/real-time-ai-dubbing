@@ -1,0 +1,124 @@
+name: real-time-ai-dubbing
+
+x-backend-env: &backend-env
+  APP_ENV: ${APP_ENV:-development}
+  APP_HOST: 0.0.0.0
+  APP_PORT: "8000"
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_USER: ${POSTGRES_USER:-dubbing}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dubbing}
+  POSTGRES_DB: ${POSTGRES_DB:-dubbing}
+  REDIS_URL: redis://redis:6379/0
+  CELERY_BROKER_URL: redis://redis:6379/1
+  CELERY_RESULT_BACKEND: redis://redis:6379/2
+  STORAGE_DIR: /data/storage
+  YT_COOKIES_FILE: ${YT_COOKIES_FILE:-}
+  YT_PROXY_URL: ${YT_PROXY_URL:-}
+  OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+  WHISPER_MODEL_SIZE: ${WHISPER_MODEL_SIZE:-small}
+  WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
+  WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-int8}
+  TTS_MAX_CONCURRENCY: ${TTS_MAX_CONCURRENCY:-3}
+  TTS_VOICE_MALE: ${TTS_VOICE_MALE:-ru-RU-DmitryNeural}
+  TTS_VOICE_FEMALE: ${TTS_VOICE_FEMALE:-ru-RU-SvetlanaNeural}
+  ATEMPO_MAX_RATE: ${ATEMPO_MAX_RATE:-1.30}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: dubbing-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-dubbing}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dubbing}
+      POSTGRES_DB: ${POSTGRES_DB:-dubbing}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-dubbing} -d ${POSTGRES_DB:-dubbing}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: dubbing-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: dubbing-backend
+    restart: unless-stopped
+    command: >
+      sh -c "alembic upgrade head &&
+             uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1 --proxy-headers"
+    environment: *backend-env
+    volumes:
+      - storage_data:/data/storage
+      - ./backend/app:/app/app
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: dubbing-worker
+    restart: unless-stopped
+    command: >
+      celery -A app.workers.celery_app.celery_app worker
+      --loglevel=${LOG_LEVEL:-INFO}
+      --concurrency=${CELERY_CONCURRENCY:-2}
+      --max-tasks-per-child=10
+      -Q dubbing,default
+    environment: *backend-env
+    volumes:
+      - storage_data:/data/storage
+      - ./backend/app:/app/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
+    container_name: dubbing-frontend
+    restart: unless-stopped
+    ports:
+      - "5173:80"
+    depends_on:
+      - backend
+
+volumes:
+  postgres_data:
+  redis_data:
+  storage_data:
